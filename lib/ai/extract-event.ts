@@ -12,38 +12,56 @@ if (!GEMINI_API_KEY) {
 const genAI = GEMINI_API_KEY ? new GoogleGenerativeAI(GEMINI_API_KEY) : null
 
 /**
- * Geminiモデル名を取得するヘルパー
+ * 抽出に使うGeminiモデル（上から順に試す）
+ *
+ * APIの「利用可能なモデル一覧」の先頭を使う方式だと、音声専用（TTS）のモデルや、
+ * 回答の前に推論過程を書き出すGemmaに当たってJSONが返らなくなるため、
+ * テキスト抽出で動作を確認したモデルを固定で指定する。
+ * 先頭のモデルが提供終了（404）になった場合は、次のモデルに自動で切り替わる。
  */
-async function getModelNames(): Promise<string[]> {
+const DEFAULT_MODEL_NAMES = ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite']
+
+/**
+ * Geminiモデル名を取得するヘルパー（環境変数 GEMINI_MODEL_NAME で上書き可能）
+ */
+function getModelNames(): string[] {
   const preferredModel = process.env.GEMINI_MODEL_NAME
-  if (preferredModel) return [preferredModel]
+  return preferredModel ? [preferredModel] : DEFAULT_MODEL_NAMES
+}
 
-  try {
-    const apiKey = process.env.GEMINI_API_KEY
-    if (!apiKey) throw new Error('GEMINI_API_KEY is not set')
+/**
+ * モデルが存在しない・提供終了した場合のエラーか
+ * （"[404 Not Found] ... is no longer available" のように大文字で返ることがある）
+ */
+function isModelUnavailableError(error: unknown): boolean {
+  return error instanceof Error && /404|not found/i.test(error.message)
+}
 
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`,
-      { method: 'GET', headers: { 'Content-Type': 'application/json' } }
-    )
+/**
+ * LLMのレスポンスからJSONオブジェクトを取り出してパースする
+ * - ```json ... ``` で囲まれている場合は中身だけを使う
+ * - 前後に説明文が付いている場合は、最初の { から最後の } までを使う
+ * 取り出せない場合は SyntaxError を投げる
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function parseJsonFromLlmResponse(responseText: string): any {
+  let jsonText = responseText.trim()
 
-    if (response.ok) {
-      const data = await response.json()
-      const available = data.models
-        ?.filter((m: any) =>
-          m.supportedGenerationMethods?.includes('generateContent') &&
-          m.name && !m.name.includes('embedding') && !m.name.includes('embed')
-        )
-        .map((m: any) => m.name.replace('models/', '')) || []
-      if (available.length > 0) return available
-    }
-  } catch (error) {
-    console.error('Error fetching available models:', error)
+  const fenced = jsonText.match(/```(?:json)?\s*([\s\S]*?)```/)
+  if (fenced) {
+    jsonText = fenced[1].trim()
   }
 
-  return [
-    'gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-flash-latest',
-  ]
+  try {
+    return JSON.parse(jsonText)
+  } catch (error) {
+    const start = jsonText.indexOf('{')
+    const end = jsonText.lastIndexOf('}')
+    if (start !== -1 && end > start) {
+      return JSON.parse(jsonText.slice(start, end + 1))
+    }
+    throw error
+  }
 }
 
 /**
@@ -161,62 +179,8 @@ export async function extractEventFromUrl(url: string): Promise<ExtractedEvent> 
   // HTMLを取得してテキストと画像URLを抽出
   const { text, imageUrl: extractedImageUrl } = await fetchAndExtractText(url)
 
-  // 環境変数でモデル名を指定可能（デフォルトは利用可能なモデルを取得）
-  const preferredModel = process.env.GEMINI_MODEL_NAME
-
-  // 利用可能なモデルを取得
-  let modelNames: string[] = []
-  
-  if (preferredModel) {
-    modelNames = [preferredModel]
-  } else {
-    try {
-      // APIを直接呼び出して利用可能なモデルを取得
-      const apiKey = process.env.GEMINI_API_KEY
-      if (!apiKey) {
-        throw new Error('GEMINI_API_KEY is not set')
-      }
-
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`,
-        { 
-          method: 'GET',
-          headers: { 'Content-Type': 'application/json' }
-        }
-      )
-      
-      if (response.ok) {
-        const data = await response.json()
-        const availableModels = data.models
-          ?.filter((m: any) => 
-            m.supportedGenerationMethods?.includes('generateContent') &&
-            m.name && 
-            !m.name.includes('embedding') &&
-            !m.name.includes('embed')
-          )
-          .map((m: any) => m.name.replace('models/', '')) || []
-        
-        if (availableModels.length > 0) {
-          modelNames = availableModels
-          console.log('Found available models:', availableModels)
-        } else {
-          console.warn('No available models found in API response')
-        }
-      } else {
-        const errorText = await response.text()
-        console.error(`Failed to fetch models: ${response.status} ${response.statusText}`, errorText)
-      }
-    } catch (error) {
-      console.error('Error fetching available models:', error)
-    }
-
-    // フォールバック: 一般的なモデル名（最新の形式も含む）
-    if (modelNames.length === 0) {
-      modelNames = [
-        'gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-flash-latest',
-      ]
-    }
-  }
+  // 使用するモデル（環境変数 GEMINI_MODEL_NAME で上書き可能）
+  const modelNames = getModelNames()
 
   const prompt = `
 あなたは謎解きイベントの情報抽出の専門家です。
@@ -258,14 +222,8 @@ ${text}
       const response = result.response
       const responseText = response.text()
 
-      // JSONを抽出（```json で囲まれている場合も考慮）
-      let jsonText = responseText.trim()
-      if (jsonText.startsWith('```')) {
-        jsonText = jsonText.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim()
-      }
-
-      // JSONをパース
-      const parsed = JSON.parse(jsonText)
+      // JSONを抽出してパース（コードブロックや前後の説明文があっても取り出す）
+      const parsed = parseJsonFromLlmResponse(responseText)
 
       // 日本語形式の日付（"2026年4月8日"）をYYYY-MM-DD形式に変換するヘルパー
       const normalizeDate = (val: unknown): string | null => {
@@ -355,24 +313,21 @@ ${text}
       console.error(`Error with model ${modelName}:`, error)
       lastError = error instanceof Error ? error : new Error(String(error))
       
-      // モデルが見つからないエラーの場合、次のモデルを試す
-      if (error instanceof Error && error.message.includes('not found')) {
+      // モデルが見つからない・提供終了の場合は、次のモデルを試す
+      if (isModelUnavailableError(error)) {
         continue
       }
-      
+
       // その他のエラー（JSON解析エラーなど）の場合は再試行しない
       if (error instanceof SyntaxError) {
         throw new Error('LLMのレスポンスを解析できませんでした。手動で入力してください。')
       }
-      
+
       if (error instanceof Error && error.message.includes('API_KEY')) {
         throw new Error('Gemini APIキーが正しく設定されていません。')
       }
-      
-      // モデルが見つからないエラー以外の場合は、そのエラーを投げる
-      if (!(error instanceof Error && error.message.includes('not found'))) {
-        throw new Error(`イベント情報の抽出に失敗しました: ${error instanceof Error ? error.message : '不明なエラー'}`)
-      }
+
+      throw new Error(`イベント情報の抽出に失敗しました: ${error instanceof Error ? error.message : '不明なエラー'}`)
     }
   }
 
@@ -394,7 +349,7 @@ export async function extractOpeningHoursFromUrl(url: string): Promise<string | 
   try {
     const { text } = await fetchAndExtractText(url)
 
-    const modelNames = await getModelNames()
+    const modelNames = getModelNames()
 
     const prompt = `
 以下のテキストは謎解きイベントの公式ページの内容です。
@@ -425,7 +380,7 @@ ${text}
         const cleaned = responseText.replace(/^["'`]+|["'`]+$/g, '').trim()
         return cleaned || null
       } catch (error) {
-        if (error instanceof Error && error.message.includes('not found')) continue
+        if (isModelUnavailableError(error)) continue
         console.error(`Error extracting opening hours with model ${modelName}:`, error)
         return null
       }
@@ -450,7 +405,7 @@ export async function extractLocationFromUrl(url: string): Promise<string | null
   try {
     const { text } = await fetchAndExtractText(url)
 
-    const modelNames = await getModelNames()
+    const modelNames = getModelNames()
 
     const prompt = `
 以下のテキストは謎解きイベントの公式ページの内容です。
@@ -480,7 +435,7 @@ ${text}
         const cleaned = responseText.replace(/^["'`]+|["'`]+$/g, '').trim()
         return cleaned || null
       } catch (error) {
-        if (error instanceof Error && error.message.includes('not found')) continue
+        if (isModelUnavailableError(error)) continue
         console.error(`Error extracting location with model ${modelName}:`, error)
         return null
       }
